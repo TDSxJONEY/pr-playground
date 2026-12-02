@@ -1,0 +1,125 @@
+name: Patchter PR Review
+
+# Pattern A: this workflow lives in the repo it reviews and is fully
+# self-contained. The agent engine (TDSxJONEY/patchter) is cloned at run time,
+# so the bot's behaviour is versioned separately from the workflow.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "Pull request to review (owner/repo#123 or URL)"
+        required: true
+        default: TDSxJONEY/pr-playground#1
+      goal:
+        description: "Review goal in natural language"
+        required: false
+      inject_failure:
+        description: "Deterministically inject a failure to demo recovery"
+        required: false
+        type: choice
+        options: ["", "llm_429", "github_timeout"]
+        default: ""
+
+# Injection safety: every event-controlled value (PR title, comment body,
+# dispatch inputs) is passed to shells through env: — NEVER ${{ }} inside
+# run:, where a crafted comment body would be executed as shell code.
+env:
+  EVENT_NAME: ${{ github.event_name }}
+  PR_URL: ${{ github.event.pull_request.html_url }}
+  PR_TITLE: ${{ github.event.pull_request.title }}
+  ISSUE_NUMBER: ${{ github.event.issue.number }}
+  COMMENT_BODY: ${{ github.event.comment.body }}
+  INPUT_PR: ${{ inputs.pr }}
+  INPUT_GOAL: ${{ inputs.goal }}
+  INPUT_INJECT: ${{ inputs.inject_failure }}
+
+jobs:
+  prepare:
+    name: Resolve review target (injection-safe)
+    runs-on: ubuntu-latest
+    # issue_comment only fires on a real PR thread, from a human, that asks
+    # for Patchter by name — bots (incl. our own comment) never retrigger.
+    if: >-
+      github.event_name == 'pull_request' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issue_comment' &&
+       github.event.comment.user.type != 'Bot' &&
+       github.event.issue.pull_request &&
+       contains(github.event.comment.body, '@patchter'))
+    outputs:
+      pr_ref: ${{ steps.resolve.outputs.pr_ref }}
+      goal: ${{ steps.resolve.outputs.goal }}
+      inject: ${{ steps.resolve.outputs.inject }}
+    steps:
+      - id: resolve
+        shell: bash
+        run: |
+          case "$EVENT_NAME" in
+            pull_request)
+              echo "pr_ref=$PR_URL" >> "$GITHUB_OUTPUT"
+              echo "goal=$PR_TITLE" >> "$GITHUB_OUTPUT"
+              ;;
+            issue_comment)
+              echo "pr_ref=https://github.com/$GITHUB_REPOSITORY/pull/$ISSUE_NUMBER" >> "$GITHUB_OUTPUT"
+              # whatever remains after stripping the mention IS the goal
+              goal="${COMMENT_BODY//@patchter/}"
+              echo "goal=$(echo "$goal" | xargs)" >> "$GITHUB_OUTPUT"
+              ;;
+            workflow_dispatch)
+              echo "pr_ref=$INPUT_PR" >> "$GITHUB_OUTPUT"
+              echo "goal=$INPUT_GOAL" >> "$GITHUB_OUTPUT"
+              echo "inject=$INPUT_INJECT" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+  review:
+    name: Run Patchter review
+    needs: prepare
+    if: needs.prepare.outputs.pr_ref != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read        # clone the engine + read PR contents
+      pull-requests: write  # read PR data AND update our sticky comment
+      issues: write         # PR comments live on the Issues API
+    concurrency:
+      group: patchter-review-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install the Patchter engine
+        run: |
+          git clone --depth 1 https://github.com/TDSxJONEY/patchter.git engine
+          python -m pip install -e "engine[tools]"
+
+      - name: Review the pull request
+        env:
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_REF: ${{ needs.prepare.outputs.pr_ref }}
+          GOAL: ${{ needs.prepare.outputs.goal }}
+          INJECT: ${{ needs.prepare.outputs.inject }}
+        run: |
+          # bash array assembly: an empty --goal/--inject-failure would crash
+          # argparse (choices validation), so flags are added only when set.
+          args=(--pr "$PR_REF" --out out)
+          [ -n "$GOAL" ] && args+=(--goal "$GOAL")
+          [ -n "$INJECT" ] && args+=(--inject-failure "$INJECT")
+          python -m patchter review "${args[@]}"
+
+      - name: Upload review artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: patchter-review-${{ github.run_id }}
+          path: out/
+          if-no-files-found: warn
