@@ -10,3 +10,6 @@ class ReviewCountTests(unittest.TestCase):
 
     def test_empty_input(self):
         self.assertEqual(count_outcomes([]), {})
+
+    def test_unicode_case_folding(self):
+        self.assertEqual(count_outcomes(["Straße", "STRASSE"]), {"strasse": 2})
